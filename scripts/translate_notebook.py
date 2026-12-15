@@ -33,6 +33,7 @@ import re
 import time
 import hashlib
 import argparse
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -143,7 +144,12 @@ def split_chunks(lines: list[str], size: int) -> list[list[str]]:
 
 # ── Translation ─────────────────────────────────────────────────
 
+class TranslationError(RuntimeError):
+    """No usable translation was produced."""
+
+
 def translate_text(client: OpenAI, text: str) -> str:
+    reason = "empty response"
     for attempt in range(MAX_RETRIES):
         try:
             resp = client.chat.completions.create(
@@ -155,15 +161,20 @@ def translate_text(client: OpenAI, text: str) -> str:
                 temperature=0.3,
                 max_tokens=4096,
             )
-            result = resp.choices[0].message.content.strip()
-            if result:
+            choice = resp.choices[0]
+            result = (choice.message.content or "").strip()
+            if result and getattr(choice, "finish_reason", "stop") == "stop":
                 return result
-            print(f"  ⚠ Empty, retry {attempt+1}/{MAX_RETRIES}")
-        except Exception as e:
-            print(f"  ⚠ {e}, retry {attempt+1}/{MAX_RETRIES}")
-        time.sleep(2 ** attempt)
-    print("  ✗ Failed, keeping original")
-    return text
+            reason = "empty or incomplete response"
+        except Exception as exc:
+            status = getattr(exc, "status_code", None)
+            reason = f"HTTP {status}" if isinstance(status, int) else type(exc).__name__
+            if status in (401, 403):
+                raise TranslationError(f"Translation authentication failed ({reason})") from None
+        if attempt + 1 < MAX_RETRIES:
+            print(f"  ⚠ {reason}; retry {attempt+1}/{MAX_RETRIES}")
+            time.sleep(2 ** attempt)
+    raise TranslationError(f"No usable translation after {MAX_RETRIES} attempts ({reason})")
 
 
 def translate_cell_source(client: OpenAI, source: list[str]) -> list[str]:
@@ -268,7 +279,8 @@ def process_notebook_incremental(client: OpenAI, upstream_nb: dict, existing_nb:
 
 # ── Main Logic ──────────────────────────────────────────────────
 
-def translate_file(client: OpenAI, input_path: str, output_path: str, incremental: bool = False):
+def translate_file(client: OpenAI, input_path: str, output_path: str,
+                   incremental: bool = False, existing_path: str | None = None) -> tuple[int, int]:
     """Translate a single notebook file."""
     print(f"\n📄 {input_path}")
 
@@ -276,27 +288,36 @@ def translate_file(client: OpenAI, input_path: str, output_path: str, incrementa
         upstream_nb = json.load(f)
 
     existing_nb = None
-    if incremental and os.path.exists(output_path):
-        with open(output_path, "r", encoding="utf-8") as f:
+    existing_path = existing_path if existing_path is not None else output_path
+    if incremental and os.path.exists(existing_path):
+        with open(existing_path, "r", encoding="utf-8") as f:
             existing_nb = json.load(f)
 
-    os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
-
-    def save_progress(nb):
-        with open(output_path, "w", encoding="utf-8") as f:
-            json.dump(nb, f, ensure_ascii=False, indent=1)
-
     if incremental and existing_nb:
-        translated, reused, _ = process_notebook_incremental(client, upstream_nb, existing_nb, save_fn=save_progress)
-        total = translated + reused
-        print(f"  📊 {total} markdown cells: {reused} reused, {translated} translated")
+        translated, reused, _ = process_notebook_incremental(client, upstream_nb, existing_nb)
     else:
-        count = process_notebook_full(client, upstream_nb, save_fn=save_progress)
-        print(f"  📊 {count} cells translated")
+        translated = process_notebook_full(client, upstream_nb)
+        reused = 0
 
-    # Final save
-    save_progress(upstream_nb)
+    # Commit the complete notebook only after every required cell succeeded.
+    target = Path(output_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent,
+                                         delete=False) as f:
+            tmp_path = Path(f.name)
+            json.dump(upstream_nb, f, ensure_ascii=False, indent=1)
+        if target.exists():
+            tmp_path.chmod(target.stat().st_mode & 0o777)
+        tmp_path.replace(target)
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+    print(f"  📊 {translated} translated, {reused} reused")
     print(f"  💾 → {output_path}")
+    return translated, reused
 
 
 def batch_translate(client: OpenAI, input_dir: str, output_dir: str, incremental: bool = False):
