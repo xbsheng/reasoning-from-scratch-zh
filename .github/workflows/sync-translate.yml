@@ -22,6 +22,10 @@ on:
         description: "Force full re-translate (ignore cached translations)"
         type: boolean
         default: false
+      check_api_only:
+        description: "Test a single API translation without updating notebooks or creating a PR"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -43,21 +47,28 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: Test failure handling
+        run: python -m unittest discover -s tests -v
+
       - name: Install dependencies
         run: pip install openai
 
-      - name: Fetch upstream & detect changes
-        id: sync
+      - name: Check translation API only
+        if: inputs.check_api_only == true
         env:
           OPENAI_API_KEY: ${{ secrets.TRANSLATE_API_KEY }}
           OPENAI_BASE_URL: ${{ vars.TRANSLATE_BASE_URL || 'https://token-plan-cn.xiaomimimo.com/v1' }}
           TRANSLATE_MODEL: ${{ vars.TRANSLATE_MODEL || 'mimo-v2.5-pro' }}
-        run: |
-          python scripts/sync_upstream.py --repo-dir . \
-            ${{ inputs.force == true && '--force' || '' }} \
-            > sync_result.json 2>sync_log.txt
+        run: python -u scripts/run_translate.py --check-api
 
-          cat sync_log.txt
+      - name: Fetch upstream & detect changes
+        if: inputs.check_api_only != true
+        id: sync
+        run: |
+          python -u scripts/sync_upstream.py --repo-dir . \
+            ${{ inputs.force == true && '--force' || '' }} \
+            > sync_result.json
+
           echo "--- sync result ---"
           cat sync_result.json
 
@@ -78,20 +89,12 @@ jobs:
           OPENAI_BASE_URL: ${{ vars.TRANSLATE_BASE_URL || 'https://token-plan-cn.xiaomimimo.com/v1' }}
           TRANSLATE_MODEL: ${{ vars.TRANSLATE_MODEL || 'mimo-v2.5-pro' }}
         run: |
-          python scripts/run_translate.py sync_result.json . \
-            --incremental \
-            > translate_log.txt 2>&1 || true
-
-          cat translate_log.txt
-
-          # Count how many cells were actually translated
-          # Use grep + wc -l to avoid emoji encoding issues with grep -c
-          TRANSLATED=$(grep "🔄" translate_log.txt 2>/dev/null | wc -l || echo "0")
-          REUSED=$(grep "♻️" translate_log.txt 2>/dev/null | wc -l || echo "0")
-          TRANSLATED=${TRANSLATED:-0}
-          REUSED=${REUSED:-0}
-          echo "translated=$TRANSLATED" >> "$GITHUB_OUTPUT"
-          echo "reused=$REUSED" >> "$GITHUB_OUTPUT"
+          args=(--incremental)
+          if [[ "${{ inputs.force }}" == "true" ]]; then args=(); fi
+          python -u scripts/run_translate.py sync_result.json . "${args[@]}" \
+            --stats-file "$RUNNER_TEMP/translation-stats.json"
+          python -c 'import json,sys; data=json.load(open(sys.argv[1])); print("translated=" + str(data["translated"])); print("reused=" + str(data["reused"]))' \
+            "$RUNNER_TEMP/translation-stats.json" >> "$GITHUB_OUTPUT"
 
       - name: Update tracked commit
         if: steps.sync.outputs.has_changes == 'true'
@@ -114,6 +117,7 @@ jobs:
           fi
 
       - name: Create Pull Request
+        id: pr
         if: steps.sync.outputs.has_changes == 'true' && steps.diff.outputs.has_diff == 'true'
         uses: peter-evans/create-pull-request@v6
         with:
@@ -143,10 +147,10 @@ jobs:
 
       - name: Clean up staging
         if: always()
-        run: rm -rf .upstream-staging sync_result.json sync_log.txt translate_log.txt
+        run: rm -rf .upstream-staging sync_result.json
 
       - name: Summary
-        if: always()
+        if: always() && inputs.check_api_only != true
         run: |
           echo "## 📊 Sync & Translate Summary" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
@@ -155,4 +159,5 @@ jobs:
           echo "- **Notebooks processed:** ${{ steps.sync.outputs.total }}" >> "$GITHUB_STEP_SUMMARY"
           echo "- **Cells translated:** ${{ steps.translate.outputs.translated }}" >> "$GITHUB_STEP_SUMMARY"
           echo "- **Cells reused:** ${{ steps.translate.outputs.reused }}" >> "$GITHUB_STEP_SUMMARY"
-          echo "- **PR created:** ${{ steps.diff.outputs.has_diff == 'true' && '✅' || '❌ (no diff)' }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Translation step:** ${{ steps.translate.outcome }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Pull request:** ${{ steps.pr.outputs.pull-request-url || 'Not created' }}" >> "$GITHUB_STEP_SUMMARY"
